@@ -1,113 +1,96 @@
-import { useState, useMemo, useRef, useEffect, Suspense } from 'react';
+import { useState, useMemo, useRef, useEffect, useCallback, Suspense, MutableRefObject } from 'react';
 import { Canvas, useFrame, extend } from '@react-three/fiber';
 import {
-  OrbitControls,
-  Environment,
-  PerspectiveCamera,
-  shaderMaterial,
-  Float,
-  Stars,
-  Sparkles,
-  useTexture
+  OrbitControls, Environment, PerspectiveCamera, shaderMaterial,
+  Float, Stars, Sparkles, useTexture
 } from '@react-three/drei';
-import { EffectComposer, Bloom, Vignette } from '@react-three/postprocessing';
+import { EffectComposer, Bloom, Vignette, ChromaticAberration } from '@react-three/postprocessing';
 import * as THREE from 'three';
-import { MathUtils } from 'three';
+import { MathUtils, Vector2 } from 'three';
 import * as random from 'maath/random';
-import { GestureRecognizer, FilesetResolver, DrawingUtils } from "@mediapipe/tasks-vision";
+import { GestureRecognizer, FilesetResolver } from "@mediapipe/tasks-vision";
 
-// --- 动态生成照片列表 (top.jpg + 1.jpg 到 31.jpg) ---
-const TOTAL_NUMBERED_PHOTOS = 31;
-// 修改：将 top.jpg 加入到数组开头
-const bodyPhotoPaths = [
-  '/photos/top.jpg',
-  ...Array.from({ length: TOTAL_NUMBERED_PHOTOS }, (_, i) => `/photos/${i + 1}.jpg`)
-];
+type SceneState = 'INTRO' | 'CHAOS' | 'FORMED';
 
-// --- 视觉配置 ---
+// 6 photos
+const photoPaths = Array.from({ length: 6 }, (_, i) => `/photos/${i + 1}.jpg`);
+
 const CONFIG = {
   colors: {
-    emerald: '#004225', // 纯正祖母绿
-    gold: '#FFD700',
-    silver: '#ECEFF1',
-    red: '#D32F2F',
-    green: '#2E7D32',
-    white: '#FFFFFF',   // 纯白色
-    warmLight: '#FFD54F',
-    lights: ['#FF0000', '#00FF00', '#0000FF', '#FFFF00'], // 彩灯
-    // 拍立得边框颜色池 (复古柔和色系)
-    borders: ['#FFFAF0', '#F0E68C', '#E6E6FA', '#FFB6C1', '#98FB98', '#87CEFA', '#FFDAB9'],
-    // 圣诞元素颜色
-    giftColors: ['#D32F2F', '#FFD700', '#1976D2', '#2E7D32'],
-    candyColors: ['#FF0000', '#FFFFFF']
+    lights: ['#FF69B4','#FF1493','#FFB6C1','#FF69B4','#FFE4F0','#FF40A0'],
+    borders: ['#FFF0F7','#FFE4F0','#E6D0E6','#FFB6C1','#F8E6F8','#FFD0E8','#FFDAB9'],
+    giftColors: ['#FF1493','#FF69B4','#CC00AA','#FF40B0'],
+    white: '#FFFFFF',
   },
-  counts: {
-    foliage: 15000,
-    ornaments: 300,   // 拍立得照片数量
-    elements: 200,    // 圣诞元素数量
-    lights: 400       // 彩灯数量
-  },
-  tree: { height: 22, radius: 9 }, // 树体尺寸
-  photos: {
-    // top 属性不再需要，因为已经移入 body
-    body: bodyPhotoPaths
-  }
+  counts: { foliage: 15000, ornaments: 60, elements: 150, lights: 300 },
+  tree: { height: 22, radius: 9 },
 };
 
-// --- Shader Material (Foliage) ---
+// Foliage shader — adds uRevealY / uIntro for comet reveal
 const FoliageMaterial = shaderMaterial(
-  { uTime: 0, uColor: new THREE.Color(CONFIG.colors.emerald), uProgress: 0 },
-  `uniform float uTime; uniform float uProgress; attribute vec3 aTargetPos; attribute float aRandom;
-  varying vec2 vUv; varying float vMix;
-  float cubicInOut(float t) { return t < 0.5 ? 4.0 * t * t * t : 0.5 * pow(2.0 * t - 2.0, 3.0) + 1.0; }
-  void main() {
-    vUv = uv;
-    vec3 noise = vec3(sin(uTime * 1.5 + position.x), cos(uTime + position.y), sin(uTime * 1.5 + position.z)) * 0.15;
-    float t = cubicInOut(uProgress);
-    vec3 finalPos = mix(position, aTargetPos + noise, t);
-    vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
-    gl_PointSize = (60.0 * (1.0 + aRandom)) / -mvPosition.z;
-    gl_Position = projectionMatrix * mvPosition;
-    vMix = t;
+  { uTime: 0, uProgress: 0, uRevealY: -999.0, uIntro: 0.0 },
+  `uniform float uTime; uniform float uProgress; uniform float uRevealY; uniform float uIntro;
+  attribute vec3 aTargetPos; attribute float aRandom;
+  varying float vMix;
+  float cubicInOut(float t){ return t<0.5?4.0*t*t*t:0.5*pow(2.0*t-2.0,3.0)+1.0; }
+  void main(){
+    vec3 noise=vec3(sin(uTime*1.5+position.x),cos(uTime+position.y),sin(uTime*1.5+position.z))*0.15;
+    float t0=cubicInOut(uProgress);
+    float reveal=step(aTargetPos.y,uRevealY);
+    float t=mix(t0,reveal,uIntro);
+    vec3 finalPos=mix(position,aTargetPos+noise,t);
+    vec4 mvPos=modelViewMatrix*vec4(finalPos,1.0);
+    float vis=mix(1.0,reveal,uIntro);
+    gl_PointSize=(60.0*(1.0+aRandom))/-mvPos.z*vis;
+    gl_Position=projectionMatrix*mvPos;
+    vMix=t;
   }`,
-  `uniform vec3 uColor; varying float vMix;
-  void main() {
-    float r = distance(gl_PointCoord, vec2(0.5)); if (r > 0.5) discard;
-    vec3 finalColor = mix(uColor * 0.3, uColor * 1.2, vMix);
-    gl_FragColor = vec4(finalColor, 1.0);
+  `varying float vMix;
+  void main(){
+    float r=distance(gl_PointCoord,vec2(0.5)); if(r>0.5)discard;
+    vec3 col=mix(vec3(0.0,0.2,0.08),vec3(0.95,0.25,0.55),vMix*0.45);
+    gl_FragColor=vec4(col*(0.5+vMix*0.9),1.0);
   }`
 );
 extend({ FoliageMaterial });
 
-// --- Helper: Tree Shape ---
-const getTreePosition = () => {
-  const h = CONFIG.tree.height; const rBase = CONFIG.tree.radius;
-  const y = (Math.random() * h) - (h / 2); const normalizedY = (y + (h/2)) / h;
-  const currentRadius = rBase * (1 - normalizedY); const theta = Math.random() * Math.PI * 2;
-  const r = Math.random() * currentRadius;
-  return [r * Math.cos(theta), y, r * Math.sin(theta)];
-};
+// Helper: revealed for a given target height
+const isRevealed = (state: SceneState, y: number, revealY: number) =>
+  state !== 'INTRO' || revealY > y + 0.5;
 
-// --- Component: Foliage ---
-const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
+// --- Foliage ---
+const Foliage = ({ state, revealYRef }: { state: SceneState; revealYRef: MutableRefObject<number> }) => {
   const materialRef = useRef<any>(null);
   const { positions, targetPositions, randoms } = useMemo(() => {
     const count = CONFIG.counts.foliage;
-    const positions = new Float32Array(count * 3); const targetPositions = new Float32Array(count * 3); const randoms = new Float32Array(count);
+    const positions = new Float32Array(count * 3);
+    const targetPositions = new Float32Array(count * 3);
+    const randoms = new Float32Array(count);
     const spherePoints = random.inSphere(new Float32Array(count * 3), { radius: 25 }) as Float32Array;
     for (let i = 0; i < count; i++) {
-      positions[i*3] = spherePoints[i*3]; positions[i*3+1] = spherePoints[i*3+1]; positions[i*3+2] = spherePoints[i*3+2];
-      const [tx, ty, tz] = getTreePosition();
-      targetPositions[i*3] = tx; targetPositions[i*3+1] = ty; targetPositions[i*3+2] = tz;
+      positions[i*3] = spherePoints[i*3];
+      positions[i*3+1] = spherePoints[i*3+1];
+      positions[i*3+2] = spherePoints[i*3+2];
+      const h = CONFIG.tree.height;
+      const y = Math.random()*h - h/2;
+      const nr = CONFIG.tree.radius * (1 - (y + h/2)/h);
+      const th = Math.random()*Math.PI*2;
+      const rr = Math.random()*nr;
+      targetPositions[i*3] = rr*Math.cos(th);
+      targetPositions[i*3+1] = y;
+      targetPositions[i*3+2] = rr*Math.sin(th);
       randoms[i] = Math.random();
     }
     return { positions, targetPositions, randoms };
   }, []);
-  useFrame((rootState, delta) => {
-    if (materialRef.current) {
-      materialRef.current.uTime = rootState.clock.elapsedTime;
-      const targetProgress = state === 'FORMED' ? 1 : 0;
-      materialRef.current.uProgress = MathUtils.damp(materialRef.current.uProgress, targetProgress, 1.5, delta);
+  useFrame((s, delta) => {
+    const m = materialRef.current;
+    if (m) {
+      m.uTime = s.clock.elapsedTime;
+      const target = state === 'CHAOS' ? 0 : 1;
+      m.uProgress = MathUtils.damp(m.uProgress, target, 1.5, delta);
+      m.uIntro = MathUtils.damp(m.uIntro, state === 'INTRO' ? 1 : 0, 8, delta);
+      m.uRevealY = revealYRef.current;
     }
   });
   return (
@@ -123,264 +106,195 @@ const Foliage = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
   );
 };
 
-// --- Component: Photo Ornaments (Double-Sided Polaroid) ---
-const PhotoOrnaments = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const textures = useTexture(CONFIG.photos.body);
+// --- Photo Ornaments ---
+const PhotoOrnaments = ({ state, revealYRef }: { state: SceneState; revealYRef: MutableRefObject<number> }) => {
+  const textures = useTexture(photoPaths);
   const count = CONFIG.counts.ornaments;
   const groupRef = useRef<THREE.Group>(null);
+  const borderGeo = useMemo(() => new THREE.PlaneGeometry(1.2, 1.5), []);
+  const photoGeo = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
+  const data = useMemo(() => new Array(count).fill(0).map((_, i) => {
+    const cp = new THREE.Vector3((Math.random()-.5)*70,(Math.random()-.5)*70,(Math.random()-.5)*70);
+    const h=CONFIG.tree.height; const y=Math.random()*h-h/2;
+    const r=(CONFIG.tree.radius*(1-(y+h/2)/h))+0.5; const th=Math.random()*Math.PI*2;
+    return {
+      chaosPos: cp, targetPos: new THREE.Vector3(r*Math.cos(th),y,r*Math.sin(th)),
+      scale: Math.random()<0.2?2.2:0.8+Math.random()*0.6, weight: 0.8+Math.random()*1.2,
+      textureIndex: i%textures.length,
+      borderColor: CONFIG.colors.borders[Math.floor(Math.random()*CONFIG.colors.borders.length)],
+      currentPos: cp.clone(), wobbleOffset: Math.random()*10, wobbleSpeed: 0.5+Math.random()*0.5,
+      rotSpeed: { x:(Math.random()-.5)*1, y:(Math.random()-.5)*1, z:(Math.random()-.5)*1 },
+    };
+  }), [textures, count]);
 
-  const borderGeometry = useMemo(() => new THREE.PlaneGeometry(1.2, 1.5), []);
-  const photoGeometry = useMemo(() => new THREE.PlaneGeometry(1, 1), []);
-
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map((_, i) => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*70, (Math.random()-0.5)*70, (Math.random()-0.5)*70);
-      const h = CONFIG.tree.height; const y = (Math.random() * h) - (h / 2);
-      const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) + 0.5;
-      const theta = Math.random() * Math.PI * 2;
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
-
-      const isBig = Math.random() < 0.2;
-      const baseScale = isBig ? 2.2 : 0.8 + Math.random() * 0.6;
-      const weight = 0.8 + Math.random() * 1.2;
-      const borderColor = CONFIG.colors.borders[Math.floor(Math.random() * CONFIG.colors.borders.length)];
-
-      const rotationSpeed = {
-        x: (Math.random() - 0.5) * 1.0,
-        y: (Math.random() - 0.5) * 1.0,
-        z: (Math.random() - 0.5) * 1.0
-      };
-      const chaosRotation = new THREE.Euler(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
-
-      return {
-        chaosPos, targetPos, scale: baseScale, weight,
-        textureIndex: i % textures.length,
-        borderColor,
-        currentPos: chaosPos.clone(),
-        chaosRotation,
-        rotationSpeed,
-        wobbleOffset: Math.random() * 10,
-        wobbleSpeed: 0.5 + Math.random() * 0.5
-      };
-    });
-  }, [textures, count]);
-
-  useFrame((stateObj, delta) => {
+  useFrame((s, delta) => {
     if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    const time = stateObj.clock.elapsedTime;
-
-    groupRef.current.children.forEach((group, i) => {
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-
-      objData.currentPos.lerp(target, delta * (isFormed ? 0.8 * objData.weight : 0.5));
-      group.position.copy(objData.currentPos);
-
-      if (isFormed) {
-         const targetLookPos = new THREE.Vector3(group.position.x * 2, group.position.y + 0.5, group.position.z * 2);
-         group.lookAt(targetLookPos);
-
-         const wobbleX = Math.sin(time * objData.wobbleSpeed + objData.wobbleOffset) * 0.05;
-         const wobbleZ = Math.cos(time * objData.wobbleSpeed * 0.8 + objData.wobbleOffset) * 0.05;
-         group.rotation.x += wobbleX;
-         group.rotation.z += wobbleZ;
-
+    const time = s.clock.elapsedTime;
+    groupRef.current.children.forEach((g, i) => {
+      const d = data[i];
+      const formed = isRevealed(state, d.targetPos.y, revealYRef.current) && state !== 'CHAOS';
+      g.visible = state !== 'INTRO' || revealYRef.current > d.targetPos.y + 0.5;
+      d.currentPos.lerp(formed ? d.targetPos : d.chaosPos, delta*(formed?0.8*d.weight:0.5));
+      g.position.copy(d.currentPos);
+      if (formed) {
+        g.lookAt(new THREE.Vector3(d.currentPos.x*2, d.currentPos.y+.5, d.currentPos.z*2));
+        (g as THREE.Object3D).rotation.x += Math.sin(time*d.wobbleSpeed+d.wobbleOffset)*0.05;
+        (g as THREE.Object3D).rotation.z += Math.cos(time*d.wobbleSpeed*.8+d.wobbleOffset)*0.05;
       } else {
-         group.rotation.x += delta * objData.rotationSpeed.x;
-         group.rotation.y += delta * objData.rotationSpeed.y;
-         group.rotation.z += delta * objData.rotationSpeed.z;
+        (g as THREE.Object3D).rotation.x += delta*d.rotSpeed.x;
+        (g as THREE.Object3D).rotation.y += delta*d.rotSpeed.y;
+        (g as THREE.Object3D).rotation.z += delta*d.rotSpeed.z;
       }
     });
   });
 
   return (
     <group ref={groupRef}>
-      {data.map((obj, i) => (
-        <group key={i} scale={[obj.scale, obj.scale, obj.scale]} rotation={state === 'CHAOS' ? obj.chaosRotation : [0,0,0]}>
-          {/* 正面 */}
-          <group position={[0, 0, 0.015]}>
-            <mesh geometry={photoGeometry}>
-              <meshStandardMaterial
-                map={textures[obj.textureIndex]}
-                roughness={0.5} metalness={0}
-                emissive={CONFIG.colors.white} emissiveMap={textures[obj.textureIndex]} emissiveIntensity={1.0}
-                side={THREE.FrontSide}
-              />
-            </mesh>
-            <mesh geometry={borderGeometry} position={[0, -0.15, -0.01]}>
-              <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.FrontSide} />
-            </mesh>
-          </group>
-          {/* 背面 */}
-          <group position={[0, 0, -0.015]} rotation={[0, Math.PI, 0]}>
-            <mesh geometry={photoGeometry}>
-              <meshStandardMaterial
-                map={textures[obj.textureIndex]}
-                roughness={0.5} metalness={0}
-                emissive={CONFIG.colors.white} emissiveMap={textures[obj.textureIndex]} emissiveIntensity={1.0}
-                side={THREE.FrontSide}
-              />
-            </mesh>
-            <mesh geometry={borderGeometry} position={[0, -0.15, -0.01]}>
-              <meshStandardMaterial color={obj.borderColor} roughness={0.9} metalness={0} side={THREE.FrontSide} />
-            </mesh>
-          </group>
+      {data.map((d, i) => (
+        <group key={i} scale={[d.scale,d.scale,d.scale]}>
+          {[1,-1].map((side) => (
+            <group key={side} position={[0,0,side*0.015]} rotation={side===-1?[0,Math.PI,0]:[0,0,0]}>
+              <mesh geometry={photoGeo}>
+                <meshStandardMaterial map={textures[d.textureIndex]} roughness={0.5} metalness={0}
+                  emissive="#fff" emissiveMap={textures[d.textureIndex]} emissiveIntensity={1} side={THREE.FrontSide} />
+              </mesh>
+              <mesh geometry={borderGeo} position={[0,-.15,-.01]}>
+                <meshStandardMaterial color={d.borderColor} roughness={0.9} side={THREE.FrontSide} />
+              </mesh>
+            </group>
+          ))}
         </group>
       ))}
     </group>
   );
 };
 
-// --- Component: Christmas Elements ---
-const ChristmasElements = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
+// --- Christmas Elements ---
+const ChristmasElements = ({ state, revealYRef }: { state: SceneState; revealYRef: MutableRefObject<number> }) => {
   const count = CONFIG.counts.elements;
   const groupRef = useRef<THREE.Group>(null);
-
-  const boxGeometry = useMemo(() => new THREE.BoxGeometry(0.8, 0.8, 0.8), []);
-  const sphereGeometry = useMemo(() => new THREE.SphereGeometry(0.5, 16, 16), []);
-  const caneGeometry = useMemo(() => new THREE.CylinderGeometry(0.15, 0.15, 1.2, 8), []);
-
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map(() => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*60, (Math.random()-0.5)*60, (Math.random()-0.5)*60);
-      const h = CONFIG.tree.height;
-      const y = (Math.random() * h) - (h / 2);
-      const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) * 0.95;
-      const theta = Math.random() * Math.PI * 2;
-
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
-
-      const type = Math.floor(Math.random() * 3);
-      let color; let scale = 1;
-      if (type === 0) { color = CONFIG.colors.giftColors[Math.floor(Math.random() * CONFIG.colors.giftColors.length)]; scale = 0.8 + Math.random() * 0.4; }
-      else if (type === 1) { color = CONFIG.colors.giftColors[Math.floor(Math.random() * CONFIG.colors.giftColors.length)]; scale = 0.6 + Math.random() * 0.4; }
-      else { color = Math.random() > 0.5 ? CONFIG.colors.red : CONFIG.colors.white; scale = 0.7 + Math.random() * 0.3; }
-
-      const rotationSpeed = { x: (Math.random()-0.5)*2.0, y: (Math.random()-0.5)*2.0, z: (Math.random()-0.5)*2.0 };
-      return { type, chaosPos, targetPos, color, scale, currentPos: chaosPos.clone(), chaosRotation: new THREE.Euler(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI), rotationSpeed };
-    });
-  }, [boxGeometry, sphereGeometry, caneGeometry]);
-
-  useFrame((_, delta) => {
+  const boxGeo = useMemo(() => new THREE.BoxGeometry(.8,.8,.8), []);
+  const sphGeo = useMemo(() => new THREE.SphereGeometry(.5,16,16), []);
+  const data = useMemo(() => new Array(count).fill(0).map(() => {
+    const cp=new THREE.Vector3((Math.random()-.5)*60,(Math.random()-.5)*60,(Math.random()-.5)*60);
+    const h=CONFIG.tree.height; const y=Math.random()*h-h/2;
+    const r=(CONFIG.tree.radius*(1-(y+h/2)/h))*.95; const th=Math.random()*Math.PI*2;
+    const color=CONFIG.colors.giftColors[Math.floor(Math.random()*CONFIG.colors.giftColors.length)];
+    return { chaosPos:cp, targetPos:new THREE.Vector3(r*Math.cos(th),y,r*Math.sin(th)), color, scale:.6+Math.random()*.5, type:Math.floor(Math.random()*2), currentPos:cp.clone(), rotSpeed:{x:(Math.random()-.5)*2,y:(Math.random()-.5)*2,z:(Math.random()-.5)*2} };
+  }), []);
+  useFrame((_,delta)=>{
     if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    groupRef.current.children.forEach((child, i) => {
-      const mesh = child as THREE.Mesh;
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 1.5);
-      mesh.position.copy(objData.currentPos);
-      mesh.rotation.x += delta * objData.rotationSpeed.x; mesh.rotation.y += delta * objData.rotationSpeed.y; mesh.rotation.z += delta * objData.rotationSpeed.z;
+    groupRef.current.children.forEach((c,i)=>{
+      const d=data[i]; const mesh=c as THREE.Mesh;
+      const formed = isRevealed(state, d.targetPos.y, revealYRef.current) && state!=='CHAOS';
+      mesh.visible = state!=='INTRO'||revealYRef.current>d.targetPos.y+.5;
+      d.currentPos.lerp(formed?d.targetPos:d.chaosPos,delta*1.5);
+      mesh.position.copy(d.currentPos);
+      mesh.rotation.x+=delta*d.rotSpeed.x; mesh.rotation.y+=delta*d.rotSpeed.y; mesh.rotation.z+=delta*d.rotSpeed.z;
     });
   });
-
-  return (
-    <group ref={groupRef}>
-      {data.map((obj, i) => {
-        let geometry; if (obj.type === 0) geometry = boxGeometry; else if (obj.type === 1) geometry = sphereGeometry; else geometry = caneGeometry;
-        return ( <mesh key={i} scale={[obj.scale, obj.scale, obj.scale]} geometry={geometry} rotation={obj.chaosRotation}>
-          <meshStandardMaterial color={obj.color} roughness={0.3} metalness={0.4} emissive={obj.color} emissiveIntensity={0.2} />
-        </mesh> )})}
-    </group>
-  );
+  return (<group ref={groupRef}>{data.map((d,i)=>(
+    <mesh key={i} scale={[d.scale,d.scale,d.scale]} geometry={d.type===0?boxGeo:sphGeo}>
+      <meshStandardMaterial color={d.color} roughness={.3} metalness={.4} emissive={d.color} emissiveIntensity={.4} />
+    </mesh>
+  ))}</group>);
 };
 
-// --- Component: Fairy Lights ---
-const FairyLights = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
+// --- Fairy Lights ---
+const FairyLights = ({ state, revealYRef }: { state: SceneState; revealYRef: MutableRefObject<number> }) => {
   const count = CONFIG.counts.lights;
   const groupRef = useRef<THREE.Group>(null);
-  const geometry = useMemo(() => new THREE.SphereGeometry(0.8, 8, 8), []);
-
-  const data = useMemo(() => {
-    return new Array(count).fill(0).map(() => {
-      const chaosPos = new THREE.Vector3((Math.random()-0.5)*60, (Math.random()-0.5)*60, (Math.random()-0.5)*60);
-      const h = CONFIG.tree.height; const y = (Math.random() * h) - (h / 2); const rBase = CONFIG.tree.radius;
-      const currentRadius = (rBase * (1 - (y + (h/2)) / h)) + 0.3; const theta = Math.random() * Math.PI * 2;
-      const targetPos = new THREE.Vector3(currentRadius * Math.cos(theta), y, currentRadius * Math.sin(theta));
-      const color = CONFIG.colors.lights[Math.floor(Math.random() * CONFIG.colors.lights.length)];
-      const speed = 2 + Math.random() * 3;
-      return { chaosPos, targetPos, color, speed, currentPos: chaosPos.clone(), timeOffset: Math.random() * 100 };
-    });
-  }, []);
-
-  useFrame((stateObj, delta) => {
+  const geo = useMemo(() => new THREE.SphereGeometry(.8,8,8), []);
+  const data = useMemo(() => new Array(count).fill(0).map(() => {
+    const cp=new THREE.Vector3((Math.random()-.5)*60,(Math.random()-.5)*60,(Math.random()-.5)*60);
+    const h=CONFIG.tree.height; const y=Math.random()*h-h/2;
+    const r=(CONFIG.tree.radius*(1-(y+h/2)/h))+.3; const th=Math.random()*Math.PI*2;
+    return { chaosPos:cp, targetPos:new THREE.Vector3(r*Math.cos(th),y,r*Math.sin(th)), color:CONFIG.colors.lights[Math.floor(Math.random()*CONFIG.colors.lights.length)], speed:2+Math.random()*3, currentPos:cp.clone(), timeOffset:Math.random()*100 };
+  }), []);
+  useFrame((s,delta)=>{
     if (!groupRef.current) return;
-    const isFormed = state === 'FORMED';
-    const time = stateObj.clock.elapsedTime;
-    groupRef.current.children.forEach((child, i) => {
-      const objData = data[i];
-      const target = isFormed ? objData.targetPos : objData.chaosPos;
-      objData.currentPos.lerp(target, delta * 2.0);
-      const mesh = child as THREE.Mesh;
-      mesh.position.copy(objData.currentPos);
-      const intensity = (Math.sin(time * objData.speed + objData.timeOffset) + 1) / 2;
-      if (mesh.material) { (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity = isFormed ? 3 + intensity * 4 : 0; }
+    const time=s.clock.elapsedTime;
+    groupRef.current.children.forEach((c,i)=>{
+      const d=data[i]; const mesh=c as THREE.Mesh;
+      const formed=isRevealed(state,d.targetPos.y,revealYRef.current)&&state!=='CHAOS';
+      mesh.visible=state!=='INTRO'||revealYRef.current>d.targetPos.y+.5;
+      d.currentPos.lerp(formed?d.targetPos:d.chaosPos,delta*2);
+      mesh.position.copy(d.currentPos);
+      if (mesh.material)(mesh.material as THREE.MeshStandardMaterial).emissiveIntensity=formed?3+((Math.sin(time*d.speed+d.timeOffset)+1)/2)*5:0;
     });
   });
-
-  return (
-    <group ref={groupRef}>
-      {data.map((obj, i) => ( <mesh key={i} scale={[0.15, 0.15, 0.15]} geometry={geometry}>
-          <meshStandardMaterial color={obj.color} emissive={obj.color} emissiveIntensity={0} toneMapped={false} />
-        </mesh> ))}
-    </group>
-  );
+  return (<group ref={groupRef}>{data.map((d,i)=>(
+    <mesh key={i} scale={[.15,.15,.15]} geometry={geo}>
+      <meshStandardMaterial color={d.color} emissive={d.color} emissiveIntensity={0} toneMapped={false} />
+    </mesh>
+  ))}</group>);
 };
 
-// --- Component: Top Star (No Photo, Pure Gold 3D Star) ---
-const TopStar = ({ state }: { state: 'CHAOS' | 'FORMED' }) => {
-  const groupRef = useRef<THREE.Group>(null);
-
+// --- Top Star ---
+const TopStar = ({ state }: { state: SceneState }) => {
+  const gr = useRef<THREE.Group>(null);
   const starShape = useMemo(() => {
-    const shape = new THREE.Shape();
-    const outerRadius = 1.3; const innerRadius = 0.7; const points = 5;
-    for (let i = 0; i < points * 2; i++) {
-      const radius = i % 2 === 0 ? outerRadius : innerRadius;
-      const angle = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
-      i === 0 ? shape.moveTo(radius*Math.cos(angle), radius*Math.sin(angle)) : shape.lineTo(radius*Math.cos(angle), radius*Math.sin(angle));
-    }
-    shape.closePath();
-    return shape;
+    const s=new THREE.Shape(); const [o,r,p]=[1.3,.7,5];
+    for(let i=0;i<p*2;i++){const rad=i%2===0?o:r;const a=i/(p*2)*Math.PI*2-Math.PI/2;i===0?s.moveTo(rad*Math.cos(a),rad*Math.sin(a)):s.lineTo(rad*Math.cos(a),rad*Math.sin(a));}
+    s.closePath(); return s;
   }, []);
+  const geo = useMemo(() => new THREE.ExtrudeGeometry(starShape,{depth:.4,bevelEnabled:true,bevelThickness:.1,bevelSize:.1,bevelSegments:3}), [starShape]);
+  const mat = useMemo(() => new THREE.MeshStandardMaterial({color:'#FFD700',emissive:'#FF9ECB',emissiveIntensity:2,roughness:.1,metalness:1}), []);
+  useFrame((_,delta)=>{
+    if (gr.current){
+      gr.current.rotation.y+=delta*.5;
+      const t=state==='FORMED'?1:0;
+      gr.current.scale.lerp(new THREE.Vector3(t,t,t),delta*3);
+    }
+  });
+  return (<group ref={gr} position={[0,CONFIG.tree.height/2+1.8,0]}><Float speed={2} rotationIntensity={.2} floatIntensity={.2}><mesh geometry={geo} material={mat}/></Float></group>);
+};
 
-  const starGeometry = useMemo(() => {
-    return new THREE.ExtrudeGeometry(starShape, {
-      depth: 0.4, // 增加一点厚度
-      bevelEnabled: true, bevelThickness: 0.1, bevelSize: 0.1, bevelSegments: 3,
-    });
-  }, [starShape]);
-
-  // 纯金材质
-  const goldMaterial = useMemo(() => new THREE.MeshStandardMaterial({
-    color: CONFIG.colors.gold,
-    emissive: CONFIG.colors.gold,
-    emissiveIntensity: 1.5, // 适中亮度，既发光又有质感
-    roughness: 0.1,
-    metalness: 1.0,
-  }), []);
+// --- Comet (intro sequence) ---
+const Comet = ({ revealYRef, onDone, active }: { revealYRef: MutableRefObject<number>; onDone: () => void; active: boolean }) => {
+  const meshRef = useRef<THREE.Mesh>(null);
+  const lightRef = useRef<THREE.PointLight>(null);
+  const tRef = useRef(0);
+  const doneRef = useRef(false);
+  const DURATION = 6.5;
+  const h = CONFIG.tree.height;
 
   useFrame((_, delta) => {
-    if (groupRef.current) {
-      groupRef.current.rotation.y += delta * 0.5;
-      const targetScale = state === 'FORMED' ? 1 : 0;
-      groupRef.current.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), delta * 3);
-    }
+    if (!active || doneRef.current) return;
+    tRef.current = Math.min(1, tRef.current + delta / DURATION);
+    const t = tRef.current;
+    const y = -h/2 - 2 + t * (h + 6);
+    const normY = (y + h/2) / h;
+    const radius = Math.max(0.5, CONFIG.tree.radius * (1 - normY) + 1.2);
+    const angle = t * 8 * Math.PI * 2;
+    const px = Math.cos(angle) * radius;
+    const pz = Math.sin(angle) * radius;
+    if (meshRef.current) meshRef.current.position.set(px, y, pz);
+    if (lightRef.current) lightRef.current.position.set(px, y, pz);
+    revealYRef.current = y + 1.5;
+    if (t >= 1 && !doneRef.current) { doneRef.current = true; onDone(); }
   });
 
+  if (!active) return null;
   return (
-    <group ref={groupRef} position={[0, CONFIG.tree.height / 2 + 1.8, 0]}>
-      <Float speed={2} rotationIntensity={0.2} floatIntensity={0.2}>
-        <mesh geometry={starGeometry} material={goldMaterial} />
-      </Float>
-    </group>
+    <>
+      <mesh ref={meshRef}>
+        <sphereGeometry args={[0.5, 12, 12]} />
+        <meshBasicMaterial color="#FFE4F0" toneMapped={false} />
+      </mesh>
+      <mesh position={[0,-h/2-2,0]}>
+        <sphereGeometry args={[1.2, 8, 8]} />
+        <meshBasicMaterial color="#FF69B4" toneMapped={false} transparent opacity={0.0} />
+      </mesh>
+      <pointLight ref={lightRef} color="#FF69B4" intensity={600} distance={18} />
+    </>
   );
 };
 
-// --- Main Scene Experience ---
-const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORMED', rotationSpeed: number }) => {
+// --- Experience ---
+const Experience = ({ sceneState, rotationSpeed, revealYRef, onIntroDone }: {
+  sceneState: SceneState; rotationSpeed: number; revealYRef: MutableRefObject<number>; onIntroDone: () => void;
+}) => {
   const controlsRef = useRef<any>(null);
   useFrame(() => {
     if (controlsRef.current) {
@@ -388,167 +302,348 @@ const Experience = ({ sceneState, rotationSpeed }: { sceneState: 'CHAOS' | 'FORM
       controlsRef.current.update();
     }
   });
-
   return (
     <>
       <PerspectiveCamera makeDefault position={[0, 8, 60]} fov={45} />
-      <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120} autoRotate={rotationSpeed === 0 && sceneState === 'FORMED'} autoRotateSpeed={0.3} maxPolarAngle={Math.PI / 1.7} />
-
-      <color attach="background" args={['#000300']} />
-      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0} fade speed={1} />
+      <OrbitControls ref={controlsRef} enablePan={false} enableZoom={true} minDistance={30} maxDistance={120}
+        autoRotate={rotationSpeed===0 && sceneState==='FORMED'} autoRotateSpeed={0.3} maxPolarAngle={Math.PI/1.7} />
+      <color attach="background" args={['#0a0308']} />
+      <Stars radius={100} depth={50} count={5000} factor={4} saturation={0.3} fade speed={0.8} />
       <Environment preset="night" background={false} />
-
-      <ambientLight intensity={0.4} color="#003311" />
-      <pointLight position={[30, 30, 30]} intensity={100} color={CONFIG.colors.warmLight} />
-      <pointLight position={[-30, 10, -30]} intensity={50} color={CONFIG.colors.gold} />
-      <pointLight position={[0, -20, 10]} intensity={30} color="#ffffff" />
-
-      <group position={[0, -6, 0]}>
-        <Foliage state={sceneState} />
+      <ambientLight intensity={0.3} color="#2a0d24" />
+      <pointLight position={[30,30,30]} intensity={120} color="#FF69B4" />
+      <pointLight position={[-30,10,-30]} intensity={60} color="#FF1493" />
+      <pointLight position={[0,-20,10]} intensity={40} color="#FFB6C1" />
+      <pointLight position={[0,20,0]} intensity={80} color="#FF40A0" />
+      <group position={[0,-6,0]}>
+        <Foliage state={sceneState} revealYRef={revealYRef} />
+        <Comet revealYRef={revealYRef} onDone={onIntroDone} active={sceneState==='INTRO'} />
         <Suspense fallback={null}>
-           <PhotoOrnaments state={sceneState} />
-           <ChristmasElements state={sceneState} />
-           <FairyLights state={sceneState} />
-           <TopStar state={sceneState} />
+          <PhotoOrnaments state={sceneState} revealYRef={revealYRef} />
+          <ChristmasElements state={sceneState} revealYRef={revealYRef} />
+          <FairyLights state={sceneState} revealYRef={revealYRef} />
+          <TopStar state={sceneState} />
         </Suspense>
-        <Sparkles count={600} scale={50} size={8} speed={0.4} opacity={0.4} color={CONFIG.colors.silver} />
+        <Sparkles count={800} scale={55} size={10} speed={0.5} opacity={0.5} color="#FF69B4" />
+        <Sparkles count={300} scale={30} size={6} speed={0.8} opacity={0.7} color="#FFB6C1" />
       </group>
-
       <EffectComposer>
-        <Bloom luminanceThreshold={0.8} luminanceSmoothing={0.1} intensity={1.5} radius={0.5} mipmapBlur />
-        <Vignette eskil={false} offset={0.1} darkness={1.2} />
+        <Bloom luminanceThreshold={0.6} luminanceSmoothing={0.1} intensity={2.5} radius={0.6} mipmapBlur />
+        <ChromaticAberration offset={new Vector2(0.0008, 0.0008)} radialModulation={false} modulationOffset={0} />
+        <Vignette eskil={false} offset={0.08} darkness={1.4} />
       </EffectComposer>
     </>
   );
 };
 
-// --- Gesture Controller ---
+
+// --- Gesture types ---
+type GestureName = 'finger1'|'finger2'|'finger3'|'finger4'|'Victory'|'ILoveYou'|'Thumb_Up'|'Closed_Fist'|'Open_Palm'|'None';
+type MpResults = {
+  gestures: { categoryName: string; score: number }[][];
+  landmarks: { x: number; y: number; z: number }[][];
+};
+
+function deriveGesture(results: MpResults): GestureName {
+  if (!results.gestures?.length || !results.landmarks?.length) return 'None';
+  const category = results.gestures[0][0]?.categoryName;
+  if (category === 'Victory') return 'Victory';
+  if (category === 'ILoveYou') return 'ILoveYou';
+  if (category === 'Thumb_Up') return 'Thumb_Up';
+  if (category === 'Closed_Fist') return 'Closed_Fist';
+  if (category === 'Open_Palm') return 'Open_Palm';
+  if (category === 'Thumb_Down') return 'None';
+  const lm = results.landmarks[0];
+  const d = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x-b.x, a.y-b.y);
+  const wrist = lm[0];
+  let count = 0;
+  for (const [tip, pip] of [[8,6],[12,10],[16,14],[20,18]] as [number,number][]) {
+    if (d(lm[tip], wrist) > d(lm[pip], wrist)) count++;
+  }
+  return (count >= 1 && count <= 4) ? (`finger${count}` as GestureName) : 'None';
+}
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const lastFiredRef = useRef<{ name: GestureName; t: number }>({ name: 'None', t: 0 });
 
   useEffect(() => {
-    let gestureRecognizer: GestureRecognizer;
-    let requestRef: number;
+    let recognizer: GestureRecognizer | null = null;
+    let raf = 0;
+    let stream: MediaStream | null = null;
+    let cancelled = false;
 
-    const setup = async () => {
-      onStatus("DOWNLOADING AI...");
-      try {
-        const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm");
-        gestureRecognizer = await GestureRecognizer.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
-            delegate: "GPU"
-          },
-          runningMode: "VIDEO",
-          numHands: 1
-        });
-        onStatus("REQUESTING CAMERA...");
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            videoRef.current.play();
-            onStatus("AI READY: SHOW HAND");
-            predictWebcam();
+    const loop = () => {
+      if (cancelled) return;
+      const v = videoRef.current;
+      if (recognizer && v && v.videoWidth > 0) {
+        const results = recognizer.recognizeForVideo(v, performance.now()) as unknown as MpResults;
+        const name = deriveGesture(results);
+        const now = performance.now();
+        if (name !== 'None') {
+          const last = lastFiredRef.current;
+          if (name !== last.name || now - last.t > 1500) {
+            lastFiredRef.current = { name, t: now };
+            onGesture(name);
           }
         } else {
-            onStatus("ERROR: CAMERA PERMISSION DENIED");
+          lastFiredRef.current.name = 'None';
         }
+        if (results.landmarks?.length) {
+          const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
+          onMove(Math.abs(speed) > 0.01 ? speed : 0);
+        } else onMove(0);
+        if (debugMode) onStatus('DETECTED: ' + (name === 'None' ? 'NO HAND' : name));
+      }
+      raf = requestAnimationFrame(loop);
+    };
+
+    const setup = async () => {
+      onStatus('DOWNLOADING AI...');
+      try {
+        const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm');
+        recognizer = await GestureRecognizer.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task',
+            delegate: 'GPU'
+          },
+          runningMode: 'VIDEO',
+          numHands: 1
+        });
+        if (cancelled) return;
+        onStatus('REQUESTING CAMERA...');
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        if (cancelled || !videoRef.current) { stream.getTracks().forEach(t => t.stop()); return; }
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+        onStatus('AI READY: SHOW HAND');
+        loop();
       } catch (err: any) {
-        onStatus(`ERROR: ${err.message || 'MODEL FAILED'}`);
+        onStatus('ERROR: ' + (err.message || 'MODEL FAILED'));
       }
     };
 
-    const predictWebcam = () => {
-      if (gestureRecognizer && videoRef.current && canvasRef.current) {
-        if (videoRef.current.videoWidth > 0) {
-            const results = gestureRecognizer.recognizeForVideo(videoRef.current, Date.now());
-            const ctx = canvasRef.current.getContext("2d");
-            if (ctx && debugMode) {
-                ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-                canvasRef.current.width = videoRef.current.videoWidth; canvasRef.current.height = videoRef.current.videoHeight;
-                if (results.landmarks) for (const landmarks of results.landmarks) {
-                        const drawingUtils = new DrawingUtils(ctx);
-                        drawingUtils.drawConnectors(landmarks, GestureRecognizer.HAND_CONNECTIONS, { color: "#FFD700", lineWidth: 2 });
-                        drawingUtils.drawLandmarks(landmarks, { color: "#FF0000", lineWidth: 1 });
-                }
-            } else if (ctx && !debugMode) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
-
-            if (results.gestures.length > 0) {
-              const name = results.gestures[0][0].categoryName; const score = results.gestures[0][0].score;
-              if (score > 0.4) {
-                 if (name === "Open_Palm") onGesture("CHAOS"); if (name === "Closed_Fist") onGesture("FORMED");
-                 if (debugMode) onStatus(`DETECTED: ${name}`);
-              }
-              if (results.landmarks.length > 0) {
-                const speed = (0.5 - results.landmarks[0][0].x) * 0.15;
-                onMove(Math.abs(speed) > 0.01 ? speed : 0);
-              }
-            } else { onMove(0); if (debugMode) onStatus("AI READY: NO HAND"); }
-        }
-        requestRef = requestAnimationFrame(predictWebcam);
-      }
-    };
     setup();
-    return () => cancelAnimationFrame(requestRef);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf);
+      stream?.getTracks().forEach(t => t.stop());
+      try { recognizer?.close(); } catch { /* not created */ }
+    };
   }, [onGesture, onMove, onStatus, debugMode]);
 
   return (
-    <>
-      <video ref={videoRef} style={{ opacity: debugMode ? 0.6 : 0, position: 'fixed', top: 0, right: 0, width: debugMode ? '320px' : '1px', zIndex: debugMode ? 100 : -1, pointerEvents: 'none', transform: 'scaleX(-1)' }} playsInline muted autoPlay />
-      <canvas ref={canvasRef} style={{ position: 'fixed', top: 0, right: 0, width: debugMode ? '320px' : '1px', height: debugMode ? 'auto' : '1px', zIndex: debugMode ? 101 : -1, pointerEvents: 'none', transform: 'scaleX(-1)' }} />
-    </>
+    <video ref={videoRef} playsInline muted autoPlay
+      style={{ opacity: debugMode ? 0.5 : 0, position: 'fixed', top: 0, right: 0,
+        width: debugMode ? '260px' : '1px', zIndex: debugMode ? 100 : -1,
+        pointerEvents: 'none', transform: 'scaleX(-1)' }} />
   );
 };
 
-// --- App Entry ---
+// --- HeartsOverlay ---
+interface Heart { id: number; left: number; size: number; dur: number; delay: number; }
+const HeartsOverlay = ({ active, onDone }: { active: boolean; onDone: () => void }) => {
+  const [hearts, setHearts] = useState<Heart[]>([]);
+  useEffect(() => {
+    if (!active) { setHearts([]); return; }
+    setHearts(Array.from({ length: 22 }, (_, i) => ({
+      id: i,
+      left: 5 + Math.random() * 90,
+      size: 20 + Math.random() * 36,
+      dur: 2.2 + Math.random() * 1.8,
+      delay: Math.random() * 1.2,
+    })));
+    const t = setTimeout(onDone, 3200);
+    return () => clearTimeout(t);
+  }, [active, onDone]);
+  if (!hearts.length) return null;
+  return (
+    <div style={{ position: 'fixed', inset: 0, zIndex: 160, pointerEvents: 'none', overflow: 'hidden' }}>
+      {hearts.map(h => (
+        <div key={h.id} style={{
+          position: 'absolute', bottom: '-60px', left: h.left + '%',
+          fontSize: h.size + 'px', lineHeight: 1,
+          animation: 'floatHeart ' + h.dur + 's ' + h.delay + 's ease-in forwards',
+          willChange: 'transform,opacity',
+        }}>❤️</div>
+      ))}
+    </div>
+  );
+};
+
+// --- MeteorBurst ---
+const MeteorBurst = ({ active, onDone }: { active: boolean; onDone: () => void }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rafRef = useRef(0);
+  useEffect(() => {
+    if (!active || !canvasRef.current) return;
+    const cv = canvasRef.current;
+    cv.width = window.innerWidth; cv.height = window.innerHeight;
+    const ctx2 = cv.getContext('2d')!;
+    const cols = ['#FF69B4', '#FF1493', '#FFB6C1', '#FF40A0', '#FFE4F0', '#FF6EC7', '#fff'];
+    type P = { x: number; y: number; vx: number; vy: number; r: number; c: string; a: number };
+    const cx = cv.width / 2, cy = cv.height / 2;
+    const particles: P[] = Array.from({ length: 160 }, () => {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 3 + Math.random() * 10;
+      return { x: cx, y: cy, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed - 4,
+        r: 2 + Math.random() * 5, c: cols[Math.floor(Math.random() * cols.length)], a: 1 };
+    });
+    const start = performance.now();
+    const draw = () => {
+      const elapsed = (performance.now() - start) / 1000;
+      ctx2.clearRect(0, 0, cv.width, cv.height);
+      let alive = false;
+      for (const p of particles) {
+        p.x += p.vx; p.y += p.vy; p.vy += 0.18; p.a = Math.max(0, 1 - elapsed / 2.2);
+        if (p.a > 0) alive = true;
+        ctx2.globalAlpha = p.a;
+        ctx2.beginPath(); ctx2.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx2.fillStyle = p.c; ctx2.fill();
+        ctx2.shadowColor = p.c; ctx2.shadowBlur = 10;
+      }
+      ctx2.globalAlpha = 1; ctx2.shadowBlur = 0;
+      if (alive) rafRef.current = requestAnimationFrame(draw);
+      else onDone();
+    };
+    rafRef.current = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(rafRef.current);
+  }, [active, onDone]);
+  if (!active) return null;
+  return <canvas ref={canvasRef} style={{ position: 'fixed', inset: 0, zIndex: 155, pointerEvents: 'none' }} />;
+};
+
+// --- PhotoLightbox ---
+const PhotoLightbox = ({ src, onClose }: { src: string; onClose: () => void }) => {
+  if (!src) return null;
+  return (
+    <div onClick={onClose} style={{
+      position: 'fixed', inset: 0, zIndex: 200, display: 'flex', alignItems: 'center', justifyContent: 'center',
+      background: 'rgba(10,3,8,0.85)', backdropFilter: 'blur(14px)', cursor: 'pointer',
+      animation: 'fadeInLB 0.3s ease',
+    }}>
+      <div onClick={e => e.stopPropagation()} style={{
+        padding: '16px 16px 50px', borderRadius: '3px',
+        background: 'linear-gradient(135deg,#2a0d24,#150616)',
+        boxShadow: '0 0 60px rgba(255,105,180,0.55), 0 0 120px rgba(255,20,147,0.25)',
+        border: '1px solid rgba(255,105,180,0.3)',
+        animation: 'popInLB 0.35s cubic-bezier(0.34,1.56,0.64,1)',
+        maxWidth: '80vw',
+      }}>
+        <img src={src} alt="" style={{ display: 'block', maxWidth: '68vw', maxHeight: '64vh', objectFit: 'contain', borderRadius: '2px' }} />
+      </div>
+    </div>
+  );
+};
+
+// --- App ---
 export default function GrandTreeApp() {
-  const [sceneState, setSceneState] = useState<'CHAOS' | 'FORMED'>('CHAOS');
+  const [sceneState, setSceneState] = useState<SceneState>('INTRO');
   const [rotationSpeed, setRotationSpeed] = useState(0);
-  const [aiStatus, setAiStatus] = useState("INITIALIZING...");
+  const [aiStatus, setAiStatus] = useState('INITIALIZING...');
   const [debugMode, setDebugMode] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState('');
+  const [meteorActive, setMeteorActive] = useState(false);
+  const [heartsActive, setHeartsActive] = useState(false);
+  const revealYRef = useRef<number>(-999);
+  const burstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sceneStateRef = useRef<SceneState>('INTRO');
+
+  useEffect(() => { sceneStateRef.current = sceneState; }, [sceneState]);
+
+  const cancelBurst = useCallback(() => {
+    if (burstTimerRef.current) { clearTimeout(burstTimerRef.current); burstTimerRef.current = null; }
+  }, []);
+
+  const closeOverlays = useCallback(() => {
+    setLightboxSrc('');
+    setMeteorActive(false);
+    setHeartsActive(false);
+  }, []);
+
+  const handleIntroDone = useCallback(() => {
+    setSceneState('FORMED');
+  }, []);
+
+  const handleGesture = useCallback((name: GestureName) => {
+    if (sceneStateRef.current === 'INTRO') return;
+    cancelBurst();
+    switch (name) {
+      case 'Closed_Fist': closeOverlays(); setSceneState('FORMED'); break;
+      case 'Open_Palm': closeOverlays(); setSceneState('CHAOS'); break;
+      case 'finger1': setLightboxSrc(photoPaths[0]); break;
+      case 'finger2': setLightboxSrc(photoPaths[1]); break;
+      case 'finger3': setLightboxSrc(photoPaths[2]); break;
+      case 'finger4': setLightboxSrc(photoPaths[3]); break;
+      case 'Victory': setLightboxSrc(photoPaths[Math.floor(Math.random() * photoPaths.length)]); break;
+      case 'ILoveYou': setHeartsActive(true); break;
+      case 'Thumb_Up': setMeteorActive(true); break;
+    }
+  }, [cancelBurst, closeOverlays]);
+
+  const handleMeteorDone = useCallback(() => setMeteorActive(false), []);
+  const handleHeartsDone = useCallback(() => setHeartsActive(false), []);
 
   return (
-    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#000', position: 'relative', overflow: 'hidden' }}>
+    <div style={{ width: '100vw', height: '100vh', backgroundColor: '#0a0308', position: 'relative', overflow: 'hidden' }}>
+      <style>{`
+        @keyframes floatHeart {
+          0%   { transform: translateY(0) scale(1); opacity: 1; }
+          80%  { opacity: 0.8; }
+          100% { transform: translateY(-110vh) scale(1.4); opacity: 0; }
+        }
+        @keyframes fadeInLB { from { opacity: 0; } to { opacity: 1; } }
+        @keyframes popInLB { from { transform: scale(0.7) rotate(-3deg); opacity: 0; }
+                             to   { transform: scale(1) rotate(0deg); opacity: 1; } }
+      `}</style>
+
       <div style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, zIndex: 1 }}>
         <Canvas dpr={[1, 2]} gl={{ toneMapping: THREE.ReinhardToneMapping }} shadows>
-            <Experience sceneState={sceneState} rotationSpeed={rotationSpeed} />
+          <Experience sceneState={sceneState} rotationSpeed={rotationSpeed}
+            revealYRef={revealYRef} onIntroDone={handleIntroDone} />
         </Canvas>
       </div>
-      <GestureController onGesture={setSceneState} onMove={setRotationSpeed} onStatus={setAiStatus} debugMode={debugMode} />
 
-      {/* UI - Stats */}
-      <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#888', zIndex: 10, fontFamily: 'sans-serif', userSelect: 'none' }}>
-        <div style={{ marginBottom: '15px' }}>
-          <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Memories</p>
-          <p style={{ fontSize: '24px', color: '#FFD700', fontWeight: 'bold', margin: 0 }}>
-            {CONFIG.counts.ornaments.toLocaleString()} <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>POLAROIDS</span>
-          </p>
-        </div>
+      <GestureController onGesture={handleGesture} onMove={setRotationSpeed}
+        onStatus={setAiStatus} debugMode={debugMode} />
+
+      <div style={{ position: 'absolute', bottom: '30px', left: '40px', color: '#884466', zIndex: 10, fontFamily: 'monospace', userSelect: 'none' }}>
         <div>
-          <p style={{ fontSize: '10px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '4px' }}>Foliage</p>
-          <p style={{ fontSize: '24px', color: '#004225', fontWeight: 'bold', margin: 0 }}>
-            {(CONFIG.counts.foliage / 1000).toFixed(0)}K <span style={{ fontSize: '10px', color: '#555', fontWeight: 'normal' }}>EMERALD NEEDLES</span>
+          <p style={{ fontSize: '9px', letterSpacing: '2px', textTransform: 'uppercase', marginBottom: '3px', color: 'rgba(255,105,180,0.4)', margin: 0 }}>Memories</p>
+          <p style={{ fontSize: '22px', color: '#FF69B4', fontWeight: 'bold', margin: 0, textShadow: '0 0 15px #FF1493' }}>
+            {CONFIG.counts.ornaments} <span style={{ fontSize: '9px', color: 'rgba(255,105,180,0.4)', fontWeight: 'normal' }}>POLAROIDS</span>
           </p>
         </div>
       </div>
 
-      {/* UI - Buttons */}
-      <div style={{ position: 'absolute', bottom: '30px', right: '40px', zIndex: 10, display: 'flex', gap: '10px' }}>
-        <button onClick={() => setDebugMode(!debugMode)} style={{ padding: '12px 15px', backgroundColor: debugMode ? '#FFD700' : 'rgba(0,0,0,0.5)', border: '1px solid #FFD700', color: debugMode ? '#000' : '#FFD700', fontFamily: 'sans-serif', fontSize: '12px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {debugMode ? 'HIDE DEBUG' : '🛠 DEBUG'}
+      <div style={{ position: 'absolute', bottom: '30px', right: '40px', zIndex: 10, display: 'flex', gap: '10px', alignItems: 'center' }}>
+        <button onClick={() => setDebugMode(d => !d)} style={{ padding: '10px 14px',
+          background: debugMode ? 'rgba(255,105,180,0.3)' : 'rgba(10,3,8,0.6)',
+          border: '1px solid rgba(255,105,180,0.4)', color: '#FF69B4', fontFamily: 'monospace',
+          fontSize: '11px', fontWeight: 'bold', cursor: 'pointer', backdropFilter: 'blur(8px)', borderRadius: '4px' }}>
+          {debugMode ? 'HIDE DEBUG' : 'DEBUG'}
         </button>
-        <button onClick={() => setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS')} style={{ padding: '12px 30px', backgroundColor: 'rgba(0,0,0,0.5)', border: '1px solid rgba(255, 215, 0, 0.5)', color: '#FFD700', fontFamily: 'serif', fontSize: '14px', fontWeight: 'bold', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer', backdropFilter: 'blur(4px)' }}>
-           {sceneState === 'CHAOS' ? 'Assemble Tree' : 'Disperse'}
+        <button onClick={() => { cancelBurst(); setSceneState(s => s === 'CHAOS' ? 'FORMED' : 'CHAOS'); }} style={{
+          padding: '12px 28px', background: 'linear-gradient(135deg,rgba(255,20,147,0.15),rgba(255,105,180,0.1))',
+          border: '1px solid rgba(255,105,180,0.5)', color: '#FFB6C1', fontFamily: 'serif',
+          fontSize: '13px', letterSpacing: '3px', textTransform: 'uppercase', cursor: 'pointer',
+          backdropFilter: 'blur(8px)', borderRadius: '4px', boxShadow: '0 0 20px rgba(255,20,147,0.2)',
+          textShadow: '0 0 10px rgba(255,105,180,0.8)' }}>
+          {sceneState === 'CHAOS' ? '✦ Assemble' : '✦ Disperse'}
         </button>
       </div>
 
-      {/* UI - AI Status */}
-      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', color: aiStatus.includes('ERROR') ? '#FF0000' : 'rgba(255, 215, 0, 0.4)', fontSize: '10px', letterSpacing: '2px', zIndex: 10, background: 'rgba(0,0,0,0.5)', padding: '4px 8px', borderRadius: '4px' }}>
+      <div style={{ position: 'absolute', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 10,
+        color: aiStatus.includes('ERROR') ? '#FF1493' : 'rgba(255,105,180,0.4)',
+        fontSize: '9px', letterSpacing: '2px', background: 'rgba(10,3,8,0.6)', padding: '4px 10px',
+        borderRadius: '3px', fontFamily: 'monospace', backdropFilter: 'blur(4px)',
+        border: '1px solid rgba(255,105,180,0.1)', whiteSpace: 'nowrap' }}>
         {aiStatus}
       </div>
+
+      <PhotoLightbox src={lightboxSrc} onClose={() => setLightboxSrc('')} />
+      <MeteorBurst active={meteorActive} onDone={handleMeteorDone} />
+      <HeartsOverlay active={heartsActive} onDone={handleHeartsDone} />
     </div>
   );
 }

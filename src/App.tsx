@@ -1,4 +1,5 @@
-import { useState, useMemo, useRef, useEffect, useCallback, Suspense, MutableRefObject } from 'react';
+import { useState, useMemo, useRef, useEffect, useCallback, Suspense } from 'react';
+import type { MutableRefObject } from 'react';
 import { Canvas, useFrame, extend } from '@react-three/fiber';
 import {
   OrbitControls, Environment, PerspectiveCamera, shaderMaterial,

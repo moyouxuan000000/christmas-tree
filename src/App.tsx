@@ -347,7 +347,14 @@ type MpResults = {
 
 function deriveGesture(results: MpResults): GestureName {
   if (!results.gestures?.length || !results.landmarks?.length) return 'None';
-  const category = results.gestures[0][0]?.categoryName;
+  const gesture = results.gestures[0][0];
+  if (!gesture) return 'None';
+  const category = gesture.categoryName;
+
+  // Open_Palm 阈值较低（0.60），其他手势 0.65
+  const threshold = category === 'Open_Palm' ? 0.60 : 0.65;
+  if (gesture.score < threshold) return 'None';
+
   if (category === 'Victory') return 'Victory';
   if (category === 'ILoveYou') return 'ILoveYou';
   if (category === 'Thumb_Up') return 'Thumb_Up';

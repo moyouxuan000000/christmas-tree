@@ -13,8 +13,8 @@ import { GestureRecognizer, FilesetResolver } from "@mediapipe/tasks-vision";
 
 type SceneState = 'INTRO' | 'CHAOS' | 'FORMED';
 
-// 6 photos
-const photoPaths = Array.from({ length: 6 }, (_, i) => `/photos/${i + 1}.jpg`);
+// 5 photos
+const photoPaths = Array.from({ length: 5 }, (_, i) => `/photos/${i + 1}.jpg`);
 
 const CONFIG = {
   colors: {
@@ -339,7 +339,7 @@ const Experience = ({ sceneState, rotationSpeed, revealYRef, onIntroDone }: {
 
 
 // --- Gesture types ---
-type GestureName = 'finger1'|'finger2'|'finger3'|'finger4'|'Victory'|'ILoveYou'|'Thumb_Up'|'Closed_Fist'|'Open_Palm'|'None';
+type GestureName = 'Victory'|'ILoveYou'|'Thumb_Up'|'Thumb_Down'|'Pointing_Up'|'Closed_Fist'|'Open_Palm'|'None';
 type MpResults = {
   gestures: { categoryName: string; score: number }[][];
   landmarks: { x: number; y: number; z: number }[][];
@@ -348,27 +348,16 @@ type MpResults = {
 function deriveGesture(results: MpResults): GestureName {
   if (!results.gestures?.length || !results.landmarks?.length) return 'None';
   const gesture = results.gestures[0][0];
-  if (!gesture) return 'None';
+  if (!gesture || gesture.score < 0.70) return 'None';
   const category = gesture.categoryName;
-
-  // Open_Palm 阈值较低（0.60），其他手势 0.65
-  const threshold = category === 'Open_Palm' ? 0.60 : 0.65;
-  if (gesture.score < threshold) return 'None';
-
   if (category === 'Victory') return 'Victory';
   if (category === 'ILoveYou') return 'ILoveYou';
   if (category === 'Thumb_Up') return 'Thumb_Up';
   if (category === 'Closed_Fist') return 'Closed_Fist';
   if (category === 'Open_Palm') return 'Open_Palm';
-  if (category === 'Thumb_Down') return 'None';
-  const lm = results.landmarks[0];
-  const d = (a: { x: number; y: number }, b: { x: number; y: number }) => Math.hypot(a.x-b.x, a.y-b.y);
-  const wrist = lm[0];
-  let count = 0;
-  for (const [tip, pip] of [[8,6],[12,10],[16,14],[20,18]] as [number,number][]) {
-    if (d(lm[tip], wrist) > d(lm[pip], wrist)) count++;
-  }
-  return (count >= 1 && count <= 4) ? (`finger${count}` as GestureName) : 'None';
+  if (category === 'Thumb_Down') return 'Thumb_Down';
+  if (category === 'Pointing_Up') return 'Pointing_Up';
+  return 'None';
 }
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
@@ -390,7 +379,7 @@ const GestureController = ({ onGesture, onMove, onStatus, debugMode }: any) => {
         const now = performance.now();
         if (name !== 'None') {
           const last = lastFiredRef.current;
-          if (name !== last.name || now - last.t > 1500) {
+          if (name !== last.name || now - last.t > 2000) {
             lastFiredRef.current = { name, t: now };
             onGesture(name);
           }
@@ -579,13 +568,11 @@ export default function GrandTreeApp() {
     switch (name) {
       case 'Closed_Fist': closeOverlays(); setSceneState('FORMED'); break;
       case 'Open_Palm': closeOverlays(); setSceneState('CHAOS'); break;
-      case 'finger1': setLightboxSrc(photoPaths[0]); break;
-      case 'finger2': setLightboxSrc(photoPaths[1]); break;
-      case 'finger3': setLightboxSrc(photoPaths[2]); break;
-      case 'finger4': setLightboxSrc(photoPaths[3]); break;
-      case 'Victory': setLightboxSrc(photoPaths[Math.floor(Math.random() * photoPaths.length)]); break;
-      case 'ILoveYou': setHeartsActive(true); break;
-      case 'Thumb_Up': setMeteorActive(true); break;
+      case 'Victory': setLightboxSrc(photoPaths[0]); break;
+      case 'Thumb_Up': setLightboxSrc(photoPaths[1]); break;
+      case 'ILoveYou': setLightboxSrc(photoPaths[2]); break;
+      case 'Thumb_Down': setLightboxSrc(photoPaths[3]); break;
+      case 'Pointing_Up': setLightboxSrc(photoPaths[4]); break;
     }
   }, [cancelBurst, closeOverlays]);
 

@@ -13,8 +13,11 @@ import { GestureRecognizer, FilesetResolver } from "@mediapipe/tasks-vision";
 
 type SceneState = 'INTRO' | 'CHAOS' | 'FORMED';
 
-// 5 photos
-const photoPaths = Array.from({ length: 5 }, (_, i) => `/photos/${i + 1}.jpg`);
+// Resolve public photos relative to Vite's base path (including GitHub Pages subpaths).
+const photoPaths = Array.from(
+  { length: 5 },
+  (_, i) => `${import.meta.env.BASE_URL}photos/${i + 1}.jpg`,
+);
 
 const CONFIG = {
   colors: {
